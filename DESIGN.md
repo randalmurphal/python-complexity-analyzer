@@ -277,7 +277,48 @@ pub trait DbCallClassifier: Send + Sync {
 | `INSERT ... VALUES`                     | O(1)       | N/A                    | High       |
 | `executemany()`                         | O(K)       | N/A                    | High       |
 
-**SQL string parsing:** When the argument to `execute()` is a string literal, the plugin inspects it for WHERE, LIMIT, JOIN, subqueries. When it's a variable, confidence drops to Low.
+**SQL string parsing:** When the argument to `execute()` is a string literal, the plugin uses [sqlparser-rs](https://github.com/apache/datafusion-sqlparser-rs) to parse it into a full SQL AST. This gives us structured access to `SELECT`, `WHERE`, `JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, and subquery nodes — no heuristics needed for the query structure itself. When the SQL is in a variable (not a string literal), confidence drops to Low.
+
+### MongoDB Query-Level Analysis
+
+Beyond classifying the Python call shape (`find_one` vs `find` vs `aggregate`), the MongoDB plugin inspects the **query dict literal** from the Python AST to understand operator usage and filter selectivity. Operator classification rules adapted from [mongo-parse](https://github.com/fresheneesz/mongo-parse):
+
+| Operator in query dict | Selectivity signal | Complexity impact |
+|---|---|---|
+| `{'_id': value}` | Primary key lookup | O(1) — upgrade from O(N) |
+| `{'field': value}` (equality) | Filtered, index-dependent | O(N) but more selective |
+| `{'$in': [...]}` | Bounded set | O(K) where K = list length |
+| `{'$gt'}`/`{'$lt'}`/`{'$gte'}`/`{'$lte'}` | Range scan | O(N) partition |
+| `{'$regex': pattern}` | Full scan unless anchored (`^prefix`) | O(N) — flag if unanchored |
+| `{'$exists': true}` | Sparse filter | O(N) scan unless indexed |
+| `{'$or': [...]}` | Union of sub-filters | O(N) per branch |
+| `{'$elemMatch': {...}}` | Array element filter | O(N) |
+| `{}` (empty filter) | No filter at all | O(N) full collection scan — flag |
+| Dynamic/variable filter | Can't inspect | Low confidence |
+
+**Index optimization hints** adapted from [Dex](https://github.com/mongolab/dex) (MongoDB index analyzer):
+
+Dex's ESR rule (Equality → Sort → Range) defines optimal index field ordering. When pyca can see both the query filter and a `.sort()` call, it can flag:
+
+- Query has equality filters + sort + range but no compound index covering all three → suggest ESR-ordered index
+- Query filters on field with `$regex` without `^` anchor → "unanchored regex forces collection scan"
+- Empty filter `find({})` on large collection → "full collection scan, consider adding filter"
+- `$in` with large list (>1000 elements) → "large $in list, consider batching"
+
+These are suggestions, not complexity findings — reported as a separate `QueryOptimization` category with informational severity.
+
+**Aggregation pipeline analysis** inspects the list-of-dicts structure:
+
+| Pipeline stage | What to check | Complexity impact |
+|---|---|---|
+| `$match` | Should be first stage (reduces data early) | O(N) → O(filtered) if first |
+| `$unwind` | Array field explosion | O(N * avg_array_size) |
+| `$lookup` | Cross-collection join | O(N * M) |
+| `$group` | Accumulation | O(N) |
+| `$sort` | Without prior `$match` = sort entire collection | O(N log N) |
+| `$out` / `$merge` | Write to collection | O(N) write |
+| `$unwind` → `$lookup` | Multiplicative explosion | O(N * K * M) — flag |
+| `allowDiskUse=True` | Indicates large pipeline | Informational flag |
 
 ### Future Plugin Stubs (Not in v1)
 
@@ -981,12 +1022,52 @@ cargo test --test fixtures loops # run only loop category
 
 ---
 
+## Dependencies & Prior Art
+
+### Direct Rust Dependencies
+
+| Crate | Purpose | Status |
+|---|---|---|
+| [ruff_python_parser](https://github.com/astral-sh/ruff/tree/main/crates/ruff_python_parser) | Parse Python source into AST. Hand-written recursive descent parser, 2x faster than alternatives. | Mature. Used by ruff (>40M downloads). |
+| [ruff_python_ast](https://github.com/astral-sh/ruff/tree/main/crates/ruff_python_ast) | Python AST node types and visitor infrastructure. | Mature. Core ruff dependency. |
+| [ruff_python_semantic](https://github.com/astral-sh/ruff/tree/main/crates/ruff_python_semantic) | Scope analysis, import resolution (based on Pyright's algorithm), name resolution. This gives us cross-file call graph construction without building our own. | Mature. Powers ruff's 800+ lint rules. |
+| [sqlparser-rs](https://github.com/apache/datafusion-sqlparser-rs) | Parse SQL string literals into structured AST. Supports all major dialects (PostgreSQL, MySQL, SQLite, etc.). Pratt parser for expressions, recursive descent for statements. Visitor API for tree walking. | Mature. Apache-maintained, 8M+ crates.io downloads. Used by DataFusion, Polars, GlueSQL, LocustDB. |
+| [rayon](https://github.com/rayon-rs/rayon) | Parallel file parsing and analysis. | Mature. Standard Rust parallelism crate. |
+
+**Note on ruff crate stability:** ruff's internal crates aren't published with semver guarantees. We pin to specific ruff commits and update periodically. The [ty type checker](https://deepwiki.com/astral-sh/ruff/6-red-knot-type-checker) (formerly Red-Knot) is building on the same crates with incremental analysis via the Salsa framework — as that stabilizes, it may provide even richer semantic information we can leverage.
+
+### Prior Art — Ideas and Rules Ported From
+
+These projects are in different languages but their **classification rules, operator handling, and heuristic logic** inform our implementation:
+
+| Project | Language | What we take from it |
+|---|---|---|
+| [mongo-parse](https://github.com/fresheneesz/mongo-parse) | JavaScript | Complete MongoDB operator classification: all comparison, membership, array, logical, and field-existence operators. How to parse dot-notation field access and nested queries. Projection analysis (inclusive vs exclusive). |
+| [Dex](https://github.com/mongolab/dex) | Python | MongoDB index suggestion heuristics. The ESR rule (Equality → Sort → Range) for optimal index field ordering. Query-to-index comparison algorithm. Weighted recommendation scoring based on query frequency and cost. |
+| [MongoDB C# Analyzer](https://github.com/mongodb/mongo-csharp-analyzer) | C# | Approach of translating ORM/builder expressions to raw query language at analysis time. Architecture pattern of using Roslyn (their AST framework) to intercept and analyze DB calls statically. |
+| [COSTA](https://costa.fdi.ucm.es/papers/costa/alp12.pdf) | Java | Recurrence relation extraction from loop structures. Cost equation generation per function. Solver architecture for logarithmic, linear, polynomial, and exponential complexity classes. |
+| [RAML](https://www.raml.co/) | OCaml | Amortized resource analysis for multivariate polynomial bounds. Technique for propagating size information through function parameters and return values. |
+| [Difference Constraints](https://pmc.ncbi.nlm.nih.gov/articles/PMC6044401/) | Research | Modeling loop complexity through counter increments and resets. Handling of non-obvious iteration patterns (parsing, string matching routines). |
+| [polyglot-sql](https://github.com/tobilg/polyglot) | Rust | Rust port of sqlglot with 33 SQL dialects and 9k+ tests. Alternative to sqlparser-rs if we need SQL transpilation or optimization analysis (not planned for v1, but available). |
+
+### What Doesn't Exist (Our Novel Contribution)
+
+No existing tool combines these capabilities:
+
+1. **Static complexity inference for Python** — COSTA does this for Java, RAML for OCaml, but nobody has built it for Python
+2. **DB call heuristic classification** — Dex analyzes query logs at runtime; we do it statically from source code
+3. **Cross-file complexity propagation** — Existing Python linters (ruff, pylint) don't track algorithmic complexity across call boundaries
+4. **Unified time + memory + concurrency analysis** — Profilers measure one dimension at a time; we infer all three from code structure
+5. **Query pushdown detection** — No tool flags "this Python post-processing could be a query filter/JOIN/$lookup"
+
 ## Key Decisions
 
 | Decision | Rationale |
 |----------|-----------|
 | Rust, not Python | Need to parse 200k+ lines fast. Ruff crates are Rust-native. Single binary distribution. |
 | Ruff crates, not tree-sitter | Purpose-built for Python, faster, includes semantic model and import resolution we need. |
+| sqlparser-rs for SQL analysis | Parse SQL string literals from `execute()` calls into structured ASTs. Gives us `WHERE`/`JOIN`/`LIMIT`/`ORDER BY` analysis without heuristics. Apache-maintained, battle-tested. |
+| Python AST for MongoDB analysis | MongoDB queries in Python are dict literals — no separate MQL parser needed. Inspect dict keys directly from the Python AST. Operator rules from mongo-parse, index heuristics from Dex. |
 | Heuristic DB classification, not annotations | Users shouldn't need to modify their code. Query shape is sufficient for O(1) vs O(N) in most cases. |
 | Plugin trait for DBs, not hardcoded | Extensible by community. Core engine doesn't know about MongoDB or SQL. |
 | Pattern-based wrapper detection, not name-based | Works for any callable-forwarding function, not just retry_run. Future-proof. |
@@ -999,10 +1080,12 @@ cargo test --test fixtures loops # run only loop category
 
 ## Open Questions
 
-1. **ruff crate stability** — ruff's internal crates aren't published with semver stability guarantees. We may need to pin to specific ruff commits and update periodically. Need to evaluate if the API churn is manageable.
+1. **Type stub integration** — For external libraries without source (e.g., pymongo itself), we could use type stubs (.pyi files) to understand return types. Would improve confidence for library calls. Evaluate if ruff_python_semantic already handles this.
 
-2. **Type stub integration** — For external libraries without source (e.g., pymongo itself), we could use type stubs (.pyi files) to understand return types. Would improve confidence for library calls. Evaluate if ruff_python_semantic already handles this.
+2. **Incremental analysis** — For LSP mode (Phase 7), re-analyzing the entire project on every keystroke is wasteful. ruff's ty type checker uses the Salsa framework for incremental computation. Evaluate if we can leverage this or need our own caching.
 
-3. **Incremental analysis** — For LSP mode, re-analyzing the entire project on every keystroke is wasteful. ruff uses the Salsa framework for incremental computation. Evaluate if we can leverage this or need our own caching.
+3. **Python version differences** — Pattern matching (3.10+), walrus operator (3.8+), async generators (3.6+) all affect AST patterns. ruff already handles all Python versions, so this should be covered by using their parser.
 
-5. **Python version differences** — Pattern matching (3.10+), walrus operator (3.8+), async generators (3.6+) all affect AST patterns. ruff already handles all Python versions, so this should be covered by using their parser.
+4. **sqlparser-rs dialect detection** — When analyzing `cursor.execute(sql_string)`, we need to know which SQL dialect to parse with. Could infer from the import (`import psycopg2` → PostgreSQL, `import sqlite3` → SQLite) or make it configurable in `.pyca.toml`.
+
+5. **Dex heuristic scope** — Dex's index analysis is powerful but assumes knowledge of existing indexes. For static analysis, we can only flag obviously unindexed patterns (no filter, `$regex` without anchor, `$in` with huge list). Full index-aware analysis would require reading the DB schema, which is out of scope for v1 but could be a future config option.
