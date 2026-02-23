@@ -175,6 +175,7 @@ pub enum Confidence {
 }
 
 pub enum FindingType {
+    // Complexity findings
     NPlusOne,                     // DB call inside loop
     QuadraticNesting,             // nested loops over scaled data
     FullMaterialization,          // list() on unbounded query
@@ -184,6 +185,16 @@ pub enum FindingType {
     LinearSearch,                 // x in list (should be set)
     RecursiveBlowup,              // exponential recursion
     UnboundedMemory,              // large data alive simultaneously
+    UnboundedConcurrency,         // gather/TaskGroup without semaphore bound
+
+    // Query pushdown suggestions
+    PushdownCount,                // len(list(find())) → count_documents / SELECT COUNT
+    PushdownSort,                 // sorted(list(find())) → .sort() / ORDER BY
+    PushdownLimit,                // list(find())[0] or [:N] → find_one/.limit / LIMIT
+    PushdownProjection,           // field extraction in comprehension → projection / SELECT fields
+    PushdownFilter,               // Python if-filter after fetch → query filter / WHERE clause
+
+    // Meta
     Unknown,                      // can't analyze
     Error,                        // parse/analysis failure
 }
@@ -453,6 +464,94 @@ When a call target can't be resolved (dynamic dispatch, star imports, external l
    - Is there a base case that terminates?
 3. Apply Master theorem or recurrence solving where applicable
 4. If pattern doesn't match known forms → Unknown with reason
+
+---
+
+## Query Pushdown Detection
+
+Beyond complexity analysis, pyca detects cases where Python code performs work that could be pushed down to the database layer. This is a separate finding category — not "this is slow" but "this could be faster by letting the DB do it."
+
+### Detection Rules
+
+**Flag (N+1 — query inside loop):**
+
+```python
+# ANTI-PATTERN: N+1 queries
+for doc in db.collection.find(query):
+    related = db.other.find_one({'_id': doc['ref_id']})  # ← Flag this
+```
+
+Finding: "N+1 query pattern — inner query executes once per outer result. Consider batch fetch with `$in`/`IN` clause, or JOIN/`$lookup`."
+
+Applies identically to MongoDB and SQL:
+
+| DB | Anti-pattern | Suggested fix |
+|---|---|---|
+| MongoDB | `find_one()` inside `for doc in find()` | Batch `$in` query or `$lookup` aggregation |
+| SQL | `execute("SELECT ... WHERE id=?")` inside `for row in fetchall()` | `JOIN` in original query or `WHERE id IN (?)` batch |
+
+**Flag with low confidence (simple pushdown):**
+
+| Pattern | DB equivalent | Confidence |
+|---|---|---|
+| `for doc in find(): if doc['x'] == val` | Add filter to query / `WHERE` clause | Low |
+| `len(list(find()))` | `count_documents()` / `SELECT COUNT(*)` | Medium |
+| `sorted(list(find()), key=...)` | `.sort()` on cursor / `ORDER BY` | Medium |
+| `list(find())[0]` | `find_one()` / `LIMIT 1` | Medium |
+| `list(find())[:N]` | `.limit(N)` / `LIMIT N` | Medium |
+| `[doc['field'] for doc in find()]` | Projection / `SELECT field` | Low |
+
+Low confidence because these are often intentional (type validation, business logic filtering, defensive coding). The tool suggests but doesn't insist.
+
+**Do NOT flag (already optimized):**
+
+```python
+# Two queries joined via dict — this IS the optimization
+users = {u['_id']: u for u in db.users.find({'_id': {'$in': user_ids}})}
+for order in db.orders.find(query):
+    user = users.get(order['user_id'])  # O(1) lookup, no extra query
+```
+
+This pattern is often faster than `$lookup`/`JOIN` because:
+- Two indexed queries can outperform one joined query on large datasets
+- Avoids MongoDB's 16MB document size limit with `$lookup`
+- Gives explicit control over memory and batching
+- Common DBA guidance: separate queries + application join is valid for many workloads
+
+The tool must distinguish "query inside loop body" (bad) from "query result used as lookup table" (good).
+
+### Detection Logic
+
+1. **N+1 detection:** Already handled by the loop analyzer + DB call classifier. If a DB call is inside a loop body, it's flagged. The pushdown suggestion is an annotation on that existing finding.
+
+2. **Simple pushdown detection:** After identifying a DB call's result variable, check if the immediate downstream operations are:
+   - `len()` wrapper → suggest count
+   - `sorted()` wrapper → suggest DB sort
+   - Index `[0]` or slice `[:N]` → suggest limit
+   - Comprehension extracting fields → suggest projection
+   - Loop with `if` filtering on document fields → suggest query filter (low confidence)
+
+3. **Dict-join exemption:** If the result of a `find()` is used to build a dict (dict comprehension or loop with `dict[key] = value`), and that dict is only used for `.get()` lookups — do not flag. This is the batch+join pattern.
+
+### Fixture Tests
+
+```
+tests/fixtures/
+├── pushdown/
+│   ├── n_plus_one_mongo.py              → Flag: find_one in loop over find
+│   ├── n_plus_one_sql.py                → Flag: execute in loop over fetchall
+│   ├── batch_in_pattern.py              → NO flag: $in batch fetch
+│   ├── dict_join_pattern.py             → NO flag: two queries + dict join
+│   ├── len_of_list_find.py              → Flag low: suggest count_documents
+│   ├── sorted_list_find.py              → Flag low: suggest cursor .sort()
+│   ├── slice_list_find.py               → Flag low: suggest .limit()
+│   ├── index_zero_list_find.py          → Flag low: suggest find_one
+│   ├── comprehension_field_extract.py   → Flag low: suggest projection
+│   ├── filter_after_fetch_simple.py     → Flag low: could be query filter
+│   ├── filter_after_fetch_complex.py    → NO flag: business logic, can't push down
+│   ├── type_validation_after_fetch.py   → NO flag: isinstance checks can't be in query
+│   └── sql_join_vs_python_join.py       → Flag: N+1 SQL, suggest JOIN
+```
 
 ---
 
