@@ -185,7 +185,11 @@ pub enum FindingType {
     LinearSearch,                 // x in list (should be set)
     RecursiveBlowup,              // exponential recursion
     UnboundedMemory,              // large data alive simultaneously
-    UnboundedConcurrency,         // gather/TaskGroup without semaphore bound
+    UnboundedConcurrency,         // gather/TaskGroup/executor.submit without bound
+
+    // I/O in loops
+    HttpCallInLoop,               // requests.get/httpx/aiohttp inside loop body
+    GrpcCallInLoop,               // gRPC stub call inside loop body
 
     // Query pushdown suggestions
     PushdownCount,                // len(list(find())) → count_documents / SELECT COUNT
@@ -193,6 +197,13 @@ pub enum FindingType {
     PushdownLimit,                // list(find())[0] or [:N] → find_one/.limit / LIMIT
     PushdownProjection,           // field extraction in comprehension → projection / SELECT fields
     PushdownFilter,               // Python if-filter after fetch → query filter / WHERE clause
+
+    // Loop performance anti-patterns (constant-factor, not Big-O)
+    RegexInLoop,                  // re.match/search/sub without pre-compiled pattern
+    LoopInvariant,                // computation in loop body that doesn't change per iteration
+    GlobalLookupInLoop,           // dotted/global name access in tight loop
+    UnnecessaryListCast,          // list() on already-iterable in for loop
+    DictIteratorMisuse,           // .items() when .keys() or .values() suffices
 
     // Meta
     Unknown,                      // can't analyze
@@ -647,6 +658,124 @@ The analyzer traces the semaphore into the gather tasks and reports O(K=10) conc
 - Cancellation/error handling — doesn't affect algorithmic complexity
 - Async generator cleanup — correctness concern, not complexity
 
+### Multiprocessing and Threading
+
+The sync equivalents of `asyncio.gather`. Same concurrency analysis, different API surface:
+
+| Pattern | Time | Concurrency | Confidence |
+|---|---|---|---|
+| `ProcessPoolExecutor(max_workers=K).map(fn, items)` | O(N * per_item / K) | O(K) processes | High |
+| `ThreadPoolExecutor(max_workers=K).map(fn, items)` | O(N * per_item / K) | O(K) threads | High |
+| `Pool(K).map(fn, items)` | O(N * per_item / K) | O(K) processes | High |
+| `Pool().map(fn, items)` (no explicit K) | O(N * per_item / cpu_count) | O(cpu_count) | Medium |
+| `executor.submit(fn)` in loop, no bound | O(N) submissions | **O(N) concurrent** | High |
+| `executor.submit(fn)` in loop, with semaphore | O(N) submissions | **O(K) concurrent** | High |
+
+The key distinction: `.map()` with explicit `max_workers` is bounded (O(K) concurrent). `submit()` in an unbounded loop is the same "coroutine bomb" problem as `gather` — flag it.
+
+**Detection:** Recognize `ProcessPoolExecutor`, `ThreadPoolExecutor`, `multiprocessing.Pool` instantiation, extract the `max_workers`/pool size argument if present, and propagate to any `.map()` or `.submit()` calls on that object.
+
+### Fixture Tests (Multiprocessing)
+
+```
+tests/fixtures/
+├── multiprocessing/
+│   ├── pool_map_bounded.py               → O(N) time, O(K) concurrent
+│   ├── pool_map_default_workers.py        → O(N) time, O(cpu_count) concurrent
+│   ├── executor_map_bounded.py            → O(N) time, O(K) concurrent
+│   ├── executor_submit_unbounded.py       → O(N) time, O(N) concurrent ⚠
+│   ├── executor_submit_with_semaphore.py  → O(N) time, O(K) concurrent
+│   └── pool_inside_loop.py               → O(N*M) time ⚠
+```
+
+---
+
+## External Call Detection (HTTP, gRPC, etc.)
+
+Database calls aren't the only I/O that creates N+1 patterns. HTTP requests, gRPC calls, and other network I/O inside loops are the same anti-pattern — O(N) sequential round-trips where a batch call or concurrent execution would be O(1) or O(N/K).
+
+### Recognized Libraries
+
+| Library | Call patterns | Classification |
+|---|---|---|
+| `requests` | `requests.get/post/put/delete/patch()` | O(1) per call, O(latency) |
+| `httpx` | `httpx.get/post()`, `client.get/post()` | O(1) per call |
+| `urllib3` | `http.request()` | O(1) per call |
+| `aiohttp` | `session.get/post()` | O(1) per call (async) |
+| `grpc` | `stub.MethodName()` | O(1) per call |
+
+### Detection Rules
+
+Same logic as DB calls — the call itself is O(1), but inside a loop it's O(N) sequential round-trips:
+
+```python
+# ANTI-PATTERN: N+1 HTTP requests
+for user_id in user_ids:
+    response = requests.get(f'/api/users/{user_id}')  # ← Flag: O(N) HTTP calls
+```
+
+Finding: "HTTP call inside loop — O(N) sequential network round-trips. Consider batch API endpoint or concurrent execution."
+
+**What to flag:**
+- Any recognized HTTP/gRPC call inside a `for`/`while` loop body → N+1 network pattern
+- `await http_call()` inside `async for` loop → same issue, sequential despite being async
+
+**What NOT to flag:**
+- HTTP calls inside `gather()`/`ThreadPoolExecutor.map()` → already concurrent
+- Single HTTP call (not in a loop) → O(1), normal
+- HTTP calls in retry wrappers → unwrap, treat as single call
+
+### Fixture Tests (External Calls)
+
+```
+tests/fixtures/
+├── external_calls/
+│   ├── http_in_loop.py                   → Flag: O(N) sequential HTTP
+│   ├── http_single_call.py               → No flag: O(1)
+│   ├── http_in_gather.py                → No flag: concurrent
+│   ├── http_in_executor_map.py           → No flag: concurrent
+│   ├── grpc_in_loop.py                   → Flag: O(N) sequential gRPC
+│   ├── aiohttp_sequential_in_loop.py     → Flag: sequential despite async
+│   └── http_in_retry_wrapper.py          → No flag: unwrap, single call
+```
+
+---
+
+## Loop Performance Anti-Patterns
+
+Beyond algorithmic complexity and I/O patterns, certain Python-specific patterns inside loops have measurable constant-factor performance costs. These are lower severity than O(N²) findings but still worth flagging — especially when they're inside hot loops over large datasets.
+
+Rules adapted from [perflint](https://github.com/tonybaloney/perflint) and the [loop performance empirical study](https://stackinsight.dev/blog/loop-performance-empirical-study):
+
+| Pattern | Issue | Speedup | Confidence |
+|---|---|---|---|
+| `re.match(pattern, s)` inside loop | Regex recompiled per iteration | ~2x (CPython) | High |
+| Global/dotted name lookup in loop | `os.path.join()` in loop vs local ref | ~10-15% | Medium |
+| `try/except` wrapping loop body | Exception handling overhead per iteration | Measurable | Low |
+| `for i in list(already_iterable)` | Unnecessary materialization | Minor | High |
+| Manual list building vs comprehension | `append()` in loop vs `[x for x in ...]` | ~25% | Medium |
+| `str += s` in loop | Quadratic allocation (already covered in stdlib) | O(N) → O(N²) | High |
+| `for _, v in dict.items()` | Should use `dict.values()` | Minor | High |
+
+**These are FindingType::LoopInvariant or similar — distinct from complexity findings.** They don't change Big-O but they matter when N is large. Reported with informational severity unless inside a loop already flagged as O(N²)+, in which case they compound.
+
+**Detection:** All are AST pattern matches inside loop bodies — the loop analyzer already walks these nodes. Adding these checks is a small extension of existing infrastructure.
+
+### Fixture Tests (Loop Anti-Patterns)
+
+```
+tests/fixtures/
+├── loop_antipatterns/
+│   ├── regex_in_loop.py                  → Flag: re.compile outside loop
+│   ├── regex_precompiled.py              → No flag: compiled outside
+│   ├── global_lookup_in_loop.py          → Flag: cache as local variable
+│   ├── try_except_in_loop.py             → Flag low: exception overhead
+│   ├── unnecessary_list_cast.py          → Flag: list() on iterable
+│   ├── manual_list_build.py              → Flag: use comprehension
+│   ├── dict_items_discard_key.py         → Flag: use .values()
+│   └── loop_invariant_computation.py     → Flag: hoist outside loop
+```
+
 ---
 
 ## CLI Interface
@@ -1049,6 +1178,8 @@ These projects are in different languages but their **classification rules, oper
 | [RAML](https://www.raml.co/) | OCaml | Amortized resource analysis for multivariate polynomial bounds. Technique for propagating size information through function parameters and return values. |
 | [Difference Constraints](https://pmc.ncbi.nlm.nih.gov/articles/PMC6044401/) | Research | Modeling loop complexity through counter increments and resets. Handling of non-obvious iteration patterns (parsing, string matching routines). |
 | [polyglot-sql](https://github.com/tobilg/polyglot) | Rust | Rust port of sqlglot with 33 SQL dialects and 9k+ tests. Alternative to sqlparser-rs if we need SQL transpilation or optimization analysis (not planned for v1, but available). |
+| [perflint](https://github.com/tonybaloney/perflint) | Python (pylint plugin) | Python-specific loop performance anti-patterns: regex in loop, global lookups, unnecessary list casts, dict iterator misuse, loop-invariant statements, try/except in loop. Rules we subsume with better context (we know if the loop is over O(N) data, making constant-factor issues more relevant). |
+| [Loop Performance Study](https://stackinsight.dev/blog/loop-performance-empirical-study) | Research (40-repo scan) | Empirical benchmarks of 6 loop anti-patterns across Python and JS. Key finding: regex in loop = 2x speedup in CPython when hoisted; nested loops with lookup = 1,864x speedup at N=10k when converted to dict join; sequential await in loop = 9-75x speedup when parallelized. Validates our detection rules with measured data. |
 
 ### What Doesn't Exist (Our Novel Contribution)
 
